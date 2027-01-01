@@ -1,10 +1,12 @@
 import jwt from "jsonwebtoken";
+import mongoose from "mongoose";
 import User from "../models/User.js";
 import Conversation from "../models/Conversation.js";
 import Message from "../models/Message.js";
 
 const onlineSockets = new Map();
 const PARTICIPANT_FIELDS = "name phone email about avatarUrl avatarColor identityPublicKey isOnline lastSeen";
+const SENDER_FIELDS = "name phone avatarUrl avatarColor identityPublicKey";
 
 export function registerSocketHandlers(io) {
   io.use((socket, next) => {
@@ -25,20 +27,57 @@ export function registerSocketHandlers(io) {
     if (!onlineSockets.has(userId)) onlineSockets.set(userId, new Set());
     onlineSockets.get(userId).add(socket.id);
 
-    await User.findByIdAndUpdate(userId, { isOnline: true });
+    // Cache sender info once per socket connection to avoid populate() on every message
+    const [senderDoc, conversations] = await Promise.all([
+      User.findByIdAndUpdate(userId, { isOnline: true }, { new: true }).select(SENDER_FIELDS).lean(),
+      Conversation.find({ participants: userId }).select("_id").lean(),
+    ]);
+    socket.senderInfo = senderDoc || { _id: userId, name: "User" };
     io.emit("presence:update", { userId, isOnline: true });
-
-    const conversations = await Conversation.find({ participants: userId }).select("_id");
     conversations.forEach((c) => socket.join(c._id.toString()));
 
-    socket.on("conversation:join", (conversationId) => socket.join(conversationId));
+    socket.on("conversation:join", (conversationId) => {
+      if (conversationId) socket.join(String(conversationId));
+    });
 
+    // Rapid-fast message delivery: pre-generate _id, broadcast immediately, persist in background
     socket.on("message:send", async ({ conversationId, isEncrypted = true, ciphertext = "", iv = "", plaintext = "", forwarded = false, replyTo = null }, ack) => {
       try {
-        const convo = await Conversation.findOne({ _id: conversationId, participants: userId });
+        const convo = await Conversation.findOne({ _id: conversationId, participants: userId })
+          .select("participants")
+          .lean();
         if (!convo) return ack?.({ error: "Conversation not found" });
 
-        const msg = await Message.create({
+        const msgId = new mongoose.Types.ObjectId();
+        const now = new Date();
+        const liveMessage = {
+          _id: msgId.toString(),
+          conversationId,
+          senderId: socket.senderInfo,
+          isEncrypted,
+          ciphertext,
+          iv,
+          plaintext: isEncrypted ? "" : plaintext,
+          forwarded,
+          replyTo: replyTo || null,
+          reactions: [],
+          status: "delivered",
+          readBy: [userId],
+          createdAt: now.toISOString(),
+          updatedAt: now.toISOString(),
+        };
+
+        // 1. Broadcast immediately to all participant rooms + convo room (Socket.IO deduplicates per socket)
+        let emitter = io.to(String(conversationId));
+        convo.participants.forEach((pid) => {
+          emitter = emitter.to(`user:${pid.toString()}`);
+        });
+        emitter.emit("message:new", liveMessage);
+        ack?.({ message: liveMessage });
+
+        // 2. Persist in DB & update conversation preview in parallel without delaying delivery
+        await Message.create({
+          _id: msgId,
           conversationId,
           senderId: userId,
           isEncrypted,
@@ -49,29 +88,27 @@ export function registerSocketHandlers(io) {
           replyTo: replyTo || null,
           status: "delivered",
           readBy: [userId],
+          createdAt: now,
+          updatedAt: now,
         });
 
         const updatedConvo = await Conversation.findByIdAndUpdate(
           conversationId,
-          { lastMessage: msg._id, updatedAt: new Date() },
+          { lastMessage: msgId, updatedAt: now },
           { new: true }
         )
           .populate("participants", PARTICIPANT_FIELDS)
           .populate("pendingMembers", PARTICIPANT_FIELDS)
-          .populate("lastMessage");
+          .populate("lastMessage")
+          .lean();
 
-        const populated = await Message.findById(msg._id).populate(
-          "senderId",
-          "name phone avatarUrl avatarColor identityPublicKey"
-        );
-
-        io.to(conversationId).emit("message:new", populated);
-        convo.participants.forEach((pid) => {
-          const room = `user:${pid.toString()}`;
-          io.to(room).emit("message:new", populated);
-          io.to(room).emit("conversation:updated", updatedConvo);
-        });
-        return ack?.({ message: populated });
+        if (updatedConvo) {
+          let convoEmitter = io.to(`user:${userId}`);
+          convo.participants.forEach((pid) => {
+            convoEmitter = convoEmitter.to(`user:${pid.toString()}`);
+          });
+          convoEmitter.emit("conversation:updated", updatedConvo);
+        }
       } catch (err) {
         return ack?.({ error: err.message });
       }
@@ -81,7 +118,9 @@ export function registerSocketHandlers(io) {
     socket.on("message:read", async ({ conversationId }) => {
       try {
         if (!conversationId) return;
-        const convo = await Conversation.findOne({ _id: conversationId, participants: userId });
+        const convo = await Conversation.findOne({ _id: conversationId, participants: userId })
+          .select("participants")
+          .lean();
         if (!convo) return;
 
         const res = await Message.updateMany(
@@ -98,10 +137,11 @@ export function registerSocketHandlers(io) {
 
         if (res.modifiedCount > 0) {
           const payload = { conversationId, readerId: userId };
-          io.to(conversationId).emit("messages:read", payload);
+          let emitter = io.to(String(conversationId));
           convo.participants.forEach((pid) => {
-            io.to(`user:${pid.toString()}`).emit("messages:read", payload);
+            emitter = emitter.to(`user:${pid.toString()}`);
           });
+          emitter.emit("messages:read", payload);
         }
       } catch {
         // ignore read receipt error
@@ -117,10 +157,7 @@ export function registerSocketHandlers(io) {
       msg.plaintext = isEncrypted ? "" : plaintext;
       msg.edited = true;
       await msg.save();
-      const populated = await Message.findById(msg._id).populate(
-        "senderId",
-        "name phone avatarUrl avatarColor identityPublicKey"
-      );
+      const populated = await Message.findById(msg._id).populate("senderId", SENDER_FIELDS).lean();
       io.to(msg.conversationId.toString()).emit("message:updated", populated);
     });
 
@@ -136,18 +173,17 @@ export function registerSocketHandlers(io) {
         msg.reactions.push({ userId, emoji });
       }
       await msg.save();
-      const populated = await Message.findById(msg._id).populate(
-        "senderId",
-        "name phone avatarUrl avatarColor identityPublicKey"
-      );
+      const populated = await Message.findById(msg._id).populate("senderId", SENDER_FIELDS).lean();
       io.to(msg.conversationId.toString()).emit("message:updated", populated);
     });
 
     // Delete message ONLY for the deleting user (remains visible to other participants)
     socket.on("message:delete", async ({ messageId }) => {
-      const msg = await Message.findById(messageId);
+      const msg = await Message.findById(messageId).select("conversationId").lean();
       if (!msg) return;
-      const convo = await Conversation.findOne({ _id: msg.conversationId, participants: userId });
+      const convo = await Conversation.findOne({ _id: msg.conversationId, participants: userId })
+        .select("_id")
+        .lean();
       if (!convo) return;
       await Message.updateOne({ _id: messageId }, { $addToSet: { deletedFor: userId } });
       io.to(`user:${userId}`).emit("message:deleted", { messageId, conversationId: msg.conversationId.toString() });

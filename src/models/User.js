@@ -26,6 +26,8 @@ const userSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+userSchema.index({ name: 1 }, { unique: true, collation: { locale: "en", strength: 2 } });
+
 userSchema.methods.toSafeJSON = function () {
   return {
     id: this._id.toString(),

@@ -17,12 +17,30 @@ router.get("/", requireAuth, async (req, res) => {
   const filter = { $or: [{ participants: req.userId }, { pendingMembers: req.userId }] };
   if (req.query.private === "true") filter.isPrivate = true;
   if (req.query.private === "false") filter.isPrivate = false;
-  const conversations = await Conversation.find(filter)
+  const raw = await Conversation.find(filter)
     .populate("participants", PARTICIPANT_FIELDS)
     .populate("pendingMembers", PARTICIPANT_FIELDS)
     .populate("lastMessage")
     .sort({ updatedAt: -1 })
     .lean();
+
+  // Deduplicate any legacy duplicate 1-on-1 conversations (preferring private if either is private)
+  const seenPairs = new Map();
+  const conversations = [];
+  for (const c of raw) {
+    if (!c.isGroup && Array.isArray(c.participants) && c.participants.length === 2) {
+      const key = c.participants.map((p) => String(p._id || p)).sort().join(":");
+      const prevIdx = seenPairs.get(key);
+      if (prevIdx !== undefined) {
+        if (c.isPrivate && !conversations[prevIdx].isPrivate) {
+          conversations[prevIdx] = c;
+        }
+        continue;
+      }
+      seenPairs.set(key, conversations.length);
+    }
+    conversations.push(c);
+  }
   return res.json({ conversations });
 });
 
@@ -33,15 +51,24 @@ router.post("/", requireAuth, async (req, res) => {
     const uniqueIds = Array.from(new Set([req.userId, ...invitedIds]));
 
     if (!isGroup && uniqueIds.length === 2) {
-      const existing = await Conversation.findOne({
+      // Never create duplicate 1-on-1 conversations (check both private & regular)
+      const allMatches = await Conversation.find({
         isGroup: false,
-        isPrivate,
         participants: { $all: uniqueIds, $size: 2 },
       })
         .populate("participants", PARTICIPANT_FIELDS)
         .populate("pendingMembers", PARTICIPANT_FIELDS)
-        .populate("lastMessage");
-      if (existing) return res.json({ conversation: existing });
+        .populate("lastMessage")
+        .sort({ isPrivate: -1, updatedAt: -1 });
+
+      if (allMatches.length > 0) {
+        const existing = allMatches[0];
+        if (isPrivate && !existing.isPrivate) {
+          existing.isPrivate = true;
+          await existing.save();
+        }
+        return res.json({ conversation: existing });
+      }
     }
 
     const convo = await Conversation.create({
@@ -218,12 +245,13 @@ router.get("/:conversationId/messages", requireAuth, async (req, res) => {
   const convo = await Conversation.findOne({ _id: conversationId, participants: req.userId });
   if (!convo) return res.status(404).json({ error: "Conversation not found" });
 
-  // Exclude messages deleted by this user (delete-for-me only)
+  // Fast indexed fetch of latest 150 messages (excluding delete-for-me)
   const messages = await Message.find({ conversationId, deletedFor: { $ne: req.userId } })
     .populate("senderId", "name phone avatarUrl avatarColor identityPublicKey")
-    .sort({ createdAt: 1 })
-    .limit(200)
+    .sort({ createdAt: -1 })
+    .limit(150)
     .lean();
+  messages.reverse();
   return res.json({ messages });
 });
 

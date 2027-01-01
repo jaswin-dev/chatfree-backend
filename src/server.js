@@ -1,5 +1,6 @@
 import "dotenv/config";
 import http from "http";
+import zlib from "zlib";
 import express from "express";
 import cors from "cors";
 import { Server } from "socket.io";
@@ -16,6 +17,28 @@ const allowedOrigins = (process.env.CLIENT_ORIGINS || "http://localhost:5173")
 app.use(cors({ origin: allowedOrigins, credentials: true }));
 app.use(express.json({ limit: "12mb" }));
 
+// Zero-dependency gzip compression for JSON API responses (rapid-fast payload delivery)
+app.use((req, res, next) => {
+  const accept = req.headers["accept-encoding"] || "";
+  if (!accept.includes("gzip")) return next();
+  const origJson = res.json.bind(res);
+  res.json = (body) => {
+    try {
+      const str = JSON.stringify(body);
+      if (str.length < 1024) return origJson(body);
+      const gz = zlib.gzipSync(str, { level: 6 });
+      res.setHeader("Content-Encoding", "gzip");
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+      res.setHeader("Content-Length", gz.length);
+      return res.send(gz);
+    } catch {
+      return origJson(body);
+    }
+  };
+  next();
+});
+
+app.get("/health", (_req, res) => res.status(200).send("ok"));
 app.get("/api/health", (_req, res) => {
   res.json({ ok: true, service: "chatfree-server", timestamp: new Date().toISOString() });
 });
@@ -24,7 +47,13 @@ app.use("/api/auth", authRoutes);
 app.use("/api/chats", chatRoutes);
 
 const server = http.createServer(app);
-const io = new Server(server, { cors: { origin: allowedOrigins, credentials: true } });
+const io = new Server(server, {
+  cors: { origin: allowedOrigins, credentials: true },
+  transports: ["websocket", "polling"],
+  perMessageDeflate: false,
+  pingInterval: 10000,
+  pingTimeout: 5000,
+});
 app.set("io", io);
 registerSocketHandlers(io);
 

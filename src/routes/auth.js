@@ -15,6 +15,48 @@ function escapeRegex(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+function normalizePhone(raw) {
+  return raw ? String(raw).replace(/[^\d+]/g, "").trim() : "";
+}
+
+function normalizeEmail(raw) {
+  return raw ? String(raw).trim().toLowerCase() : "";
+}
+
+async function findUniqueConflict({ name, email, phone, excludeUserId = null }) {
+  const exclude = excludeUserId ? { _id: { $ne: excludeUserId } } : {};
+  const cleanName = name ? String(name).trim() : "";
+  const cleanEmail = normalizeEmail(email);
+  const cleanPhone = normalizePhone(phone);
+
+  if (cleanName) {
+    const dupName = await User.findOne({ ...exclude, name: cleanName })
+      .collation({ locale: "en", strength: 2 })
+      .select("_id")
+      .lean();
+    if (dupName) return "Name is already taken. Please choose a unique name.";
+  }
+  if (cleanEmail) {
+    const dupEmail = await User.findOne({ ...exclude, email: cleanEmail })
+      .select("_id")
+      .lean();
+    if (dupEmail) return "Email is already registered to another account.";
+  }
+  if (cleanPhone) {
+    const digits = cleanPhone.replace(/\D/g, "");
+    const phoneOr = [{ phone: cleanPhone }];
+    if (digits.length >= 6) {
+      phoneOr.push({ phone: `+${digits}` });
+      phoneOr.push({ phone: new RegExp(`${escapeRegex(digits.slice(-10))}$`) });
+    }
+    const dupPhone = await User.findOne({ ...exclude, $or: phoneOr })
+      .select("_id")
+      .lean();
+    if (dupPhone) return "Phone number is already registered to another account.";
+  }
+  return null;
+}
+
 // Check if a phone number is already registered (so returning users only enter OTP)
 router.post("/check-phone", async (req, res) => {
   try {
@@ -47,11 +89,22 @@ router.post("/firebase", async (req, res) => {
 
     let user = await User.findOne({ firebaseUid: decoded.uid });
     if (!user) {
+      const candidateName = (name || decoded.name || decoded.phone_number || "ChatFree User").trim();
+      const candidatePhone = decoded.phone_number ? normalizePhone(decoded.phone_number) : undefined;
+      const candidateEmail = decoded.email ? normalizeEmail(decoded.email) : undefined;
+
+      const conflict = await findUniqueConflict({
+        name: candidateName,
+        email: candidateEmail,
+        phone: candidatePhone,
+      });
+      if (conflict) return res.status(409).json({ error: conflict });
+
       user = await User.create({
         firebaseUid: decoded.uid,
-        name: (name || decoded.name || decoded.phone_number || "ChatFree User").trim(),
-        phone: decoded.phone_number || undefined,
-        email: decoded.email || undefined,
+        name: candidateName,
+        phone: candidatePhone,
+        email: candidateEmail,
         authProvider: provider,
         avatarUrl: decoded.picture || "",
         avatarColor: AVATAR_COLORS[Math.floor(Math.random() * AVATAR_COLORS.length)],
@@ -60,6 +113,8 @@ router.post("/firebase", async (req, res) => {
     } else {
       let dirty = false;
       if (name && name.trim() && user.name === user.phone) {
+        const conflict = await findUniqueConflict({ name: name.trim(), excludeUserId: user._id });
+        if (conflict) return res.status(409).json({ error: conflict });
         user.name = name.trim();
         dirty = true;
       }
@@ -80,14 +135,33 @@ router.post("/firebase", async (req, res) => {
 });
 
 router.put("/profile", requireAuth, async (req, res) => {
-  const { name, about, avatarUrl, identityPublicKey } = req.body;
-  const update = {};
-  if (typeof name === "string" && name.trim()) update.name = name.trim();
-  if (typeof about === "string") update.about = about.trim();
-  if (typeof avatarUrl === "string") update.avatarUrl = avatarUrl;
-  if (identityPublicKey) update.identityPublicKey = identityPublicKey;
-  const user = await User.findByIdAndUpdate(req.userId, update, { new: true });
-  return res.json({ user: user.toSafeJSON() });
+  try {
+    const { name, email, phone, about, avatarUrl, identityPublicKey } = req.body;
+    const conflict = await findUniqueConflict({
+      name: typeof name === "string" && name.trim() ? name.trim() : undefined,
+      email: typeof email === "string" && email.trim() ? email.trim() : undefined,
+      phone: typeof phone === "string" && phone.trim() ? phone.trim() : undefined,
+      excludeUserId: req.userId,
+    });
+    if (conflict) return res.status(409).json({ error: conflict });
+
+    const update = {};
+    if (typeof name === "string" && name.trim()) update.name = name.trim();
+    if (typeof email === "string" && email.trim()) update.email = normalizeEmail(email);
+    if (typeof phone === "string" && phone.trim()) update.phone = normalizePhone(phone);
+    if (typeof about === "string") update.about = about.trim();
+    if (typeof avatarUrl === "string") update.avatarUrl = avatarUrl;
+    if (identityPublicKey) update.identityPublicKey = identityPublicKey;
+
+    const user = await User.findByIdAndUpdate(req.userId, update, { new: true });
+    return res.json({ user: user.toSafeJSON() });
+  } catch (err) {
+    if (err.code === 11000) {
+      const field = Object.keys(err.keyPattern || {})[0] || "Field";
+      return res.status(409).json({ error: `${field} must be unique.` });
+    }
+    return res.status(500).json({ error: err.message });
+  }
 });
 
 router.get("/me", requireAuth, async (req, res) => {
