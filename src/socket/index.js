@@ -103,11 +103,14 @@ export function registerSocketHandlers(io) {
           .lean();
 
         if (updatedConvo) {
-          let convoEmitter = io.to(`user:${userId}`);
+          const privateForIds = (updatedConvo.privateFor || []).map(String);
           convo.participants.forEach((pid) => {
-            convoEmitter = convoEmitter.to(`user:${pid.toString()}`);
+            const pidStr = pid.toString();
+            io.to(`user:${pidStr}`).emit("conversation:updated", {
+              ...updatedConvo,
+              isPrivate: privateForIds.includes(pidStr),
+            });
           });
-          convoEmitter.emit("conversation:updated", updatedConvo);
         }
       } catch (err) {
         return ack?.({ error: err.message });

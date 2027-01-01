@@ -6,17 +6,28 @@ import { requireAuth } from "../middleware/auth.js";
 const router = express.Router();
 const PARTICIPANT_FIELDS = "name phone email about avatarUrl avatarColor identityPublicKey isOnline lastSeen";
 
+function formatConvoForUser(convo, viewerId) {
+  if (!convo) return convo;
+  const obj = typeof convo.toObject === "function" ? convo.toObject() : { ...convo };
+  const uid = String(viewerId);
+  const privateForIds = (obj.privateFor || []).map(String);
+  obj.isPrivate = privateForIds.includes(uid);
+  return obj;
+}
+
 async function populateConvo(id) {
   return Conversation.findById(id)
     .populate("participants", PARTICIPANT_FIELDS)
     .populate("pendingMembers", PARTICIPANT_FIELDS)
-    .populate("lastMessage");
+    .populate("lastMessage")
+    .lean();
 }
 
 router.get("/", requireAuth, async (req, res) => {
   const filter = { $or: [{ participants: req.userId }, { pendingMembers: req.userId }] };
-  if (req.query.private === "true") filter.isPrivate = true;
-  if (req.query.private === "false") filter.isPrivate = false;
+  if (req.query.private === "true") filter.privateFor = req.userId;
+  if (req.query.private === "false") filter.privateFor = { $ne: req.userId };
+
   const raw = await Conversation.find(filter)
     .populate("participants", PARTICIPANT_FIELDS)
     .populate("pendingMembers", PARTICIPANT_FIELDS)
@@ -24,10 +35,10 @@ router.get("/", requireAuth, async (req, res) => {
     .sort({ updatedAt: -1 })
     .lean();
 
-  // Deduplicate any legacy duplicate 1-on-1 conversations (preferring private if either is private)
   const seenPairs = new Map();
   const conversations = [];
-  for (const c of raw) {
+  for (const item of raw) {
+    const c = formatConvoForUser(item, req.userId);
     if (!c.isGroup && Array.isArray(c.participants) && c.participants.length === 2) {
       const key = c.participants.map((p) => String(p._id || p)).sort().join(":");
       const prevIdx = seenPairs.get(key);
@@ -51,7 +62,6 @@ router.post("/", requireAuth, async (req, res) => {
     const uniqueIds = Array.from(new Set([req.userId, ...invitedIds]));
 
     if (!isGroup && uniqueIds.length === 2) {
-      // Never create duplicate 1-on-1 conversations (check both private & regular)
       const allMatches = await Conversation.find({
         isGroup: false,
         participants: { $all: uniqueIds, $size: 2 },
@@ -59,24 +69,28 @@ router.post("/", requireAuth, async (req, res) => {
         .populate("participants", PARTICIPANT_FIELDS)
         .populate("pendingMembers", PARTICIPANT_FIELDS)
         .populate("lastMessage")
-        .sort({ isPrivate: -1, updatedAt: -1 });
+        .sort({ updatedAt: -1 });
 
       if (allMatches.length > 0) {
         const existing = allMatches[0];
-        if (isPrivate && !existing.isPrivate) {
-          existing.isPrivate = true;
-          await existing.save();
+        if (isPrivate) {
+          await Conversation.updateOne(
+            { _id: existing._id },
+            { $addToSet: { privateFor: req.userId }, $set: { isPrivate: false } }
+          );
+          const refreshed = await populateConvo(existing._id);
+          return res.json({ conversation: formatConvoForUser(refreshed, req.userId) });
         }
-        return res.json({ conversation: existing });
+        return res.json({ conversation: formatConvoForUser(existing, req.userId) });
       }
     }
 
     const convo = await Conversation.create({
       isGroup,
-      isPrivate,
+      isPrivate: false,
+      privateFor: isPrivate ? [req.userId] : [],
       groupName: isGroup ? (groupName.trim() || "New Group") : "",
       groupAdmin: isGroup ? req.userId : null,
-      // For groups, invited members start in pendingMembers until they click "Accept & Chat"
       participants: isGroup ? [req.userId] : uniqueIds,
       pendingMembers: isGroup ? invitedIds : [],
     });
@@ -84,16 +98,17 @@ router.post("/", requireAuth, async (req, res) => {
 
     const io = req.app.get("io");
     if (io) {
-      uniqueIds.forEach((pid) => io.to(`user:${pid}`).emit("conversation:new", populated));
+      uniqueIds.forEach((pid) =>
+        io.to(`user:${pid}`).emit("conversation:new", formatConvoForUser(populated, pid))
+      );
     }
 
-    return res.status(201).json({ conversation: populated });
+    return res.status(201).json({ conversation: formatConvoForUser(populated, req.userId) });
   } catch (err) {
     return res.status(500).json({ error: err.message });
   }
 });
 
-// Accept group invitation ("Accept & Chat")
 router.post("/:conversationId/accept", requireAuth, async (req, res) => {
   try {
     const { conversationId } = req.params;
@@ -111,15 +126,16 @@ router.post("/:conversationId/accept", requireAuth, async (req, res) => {
         ...convo.participants.map((p) => p.toString()),
         ...(convo.pendingMembers || []).map((p) => p.toString()),
       ];
-      allIds.forEach((pid) => io.to(`user:${pid}`).emit("conversation:updated", populated));
+      allIds.forEach((pid) =>
+        io.to(`user:${pid}`).emit("conversation:updated", formatConvoForUser(populated, pid))
+      );
     }
-    return res.json({ conversation: populated });
+    return res.json({ conversation: formatConvoForUser(populated, req.userId) });
   } catch (err) {
     return res.status(500).json({ error: err.message });
   }
 });
 
-// Invite additional members to an existing group
 router.post("/:conversationId/members", requireAuth, async (req, res) => {
   try {
     const { conversationId } = req.params;
@@ -142,16 +158,19 @@ router.post("/:conversationId/members", requireAuth, async (req, res) => {
     const populated = await populateConvo(conversationId);
     const io = req.app.get("io");
     if (io) {
-      newInvites.forEach((pid) => io.to(`user:${pid}`).emit("conversation:new", populated));
-      convo.participants.forEach((pid) => io.to(`user:${pid.toString()}`).emit("conversation:updated", populated));
+      newInvites.forEach((pid) =>
+        io.to(`user:${pid}`).emit("conversation:new", formatConvoForUser(populated, pid))
+      );
+      convo.participants.forEach((pid) =>
+        io.to(`user:${pid.toString()}`).emit("conversation:updated", formatConvoForUser(populated, pid))
+      );
     }
-    return res.json({ conversation: populated });
+    return res.json({ conversation: formatConvoForUser(populated, req.userId) });
   } catch (err) {
     return res.status(500).json({ error: err.message });
   }
 });
 
-// Exit group (removes group automatically from exiting user's device only)
 router.post("/:conversationId/exit", requireAuth, async (req, res) => {
   try {
     const { conversationId } = req.params;
@@ -164,7 +183,7 @@ router.post("/:conversationId/exit", requireAuth, async (req, res) => {
 
     await Conversation.updateOne(
       { _id: conversationId },
-      { $pull: { participants: req.userId, pendingMembers: req.userId } }
+      { $pull: { participants: req.userId, pendingMembers: req.userId, privateFor: req.userId } }
     );
 
     const updated = await populateConvo(conversationId);
@@ -176,7 +195,9 @@ router.post("/:conversationId/exit", requireAuth, async (req, res) => {
           ...updated.participants.map((p) => p._id.toString()),
           ...(updated.pendingMembers || []).map((p) => p._id.toString()),
         ];
-        remaining.forEach((pid) => io.to(`user:${pid}`).emit("conversation:updated", updated));
+        remaining.forEach((pid) =>
+          io.to(`user:${pid}`).emit("conversation:updated", formatConvoForUser(updated, pid))
+        );
       }
     }
 
@@ -186,20 +207,27 @@ router.post("/:conversationId/exit", requireAuth, async (req, res) => {
   }
 });
 
+// Toggle Private ONLY for the requesting user (never affects the other participant)
 router.patch("/:conversationId/private", requireAuth, async (req, res) => {
   try {
     const { conversationId } = req.params;
-    const { isPrivate } = req.body;
+    const makePrivate = Boolean(req.body.isPrivate);
+    const updateOp = makePrivate
+      ? { $addToSet: { privateFor: req.userId }, $set: { isPrivate: false } }
+      : { $pull: { privateFor: req.userId }, $set: { isPrivate: false } };
+
     const convo = await Conversation.findOneAndUpdate(
       { _id: conversationId, participants: req.userId },
-      { isPrivate: Boolean(isPrivate) },
+      updateOp,
       { new: true }
     )
       .populate("participants", PARTICIPANT_FIELDS)
       .populate("pendingMembers", PARTICIPANT_FIELDS)
-      .populate("lastMessage");
+      .populate("lastMessage")
+      .lean();
+
     if (!convo) return res.status(404).json({ error: "Conversation not found" });
-    return res.json({ conversation: convo });
+    return res.json({ conversation: formatConvoForUser(convo, req.userId) });
   } catch (err) {
     return res.status(500).json({ error: err.message });
   }
@@ -214,11 +242,10 @@ router.delete("/:conversationId", requireAuth, async (req, res) => {
     });
     if (!convo) return res.status(404).json({ error: "Conversation not found" });
 
-    // If it's a group, exit only for this user
     if (convo.isGroup) {
       await Conversation.updateOne(
         { _id: conversationId },
-        { $pull: { participants: req.userId, pendingMembers: req.userId } }
+        { $pull: { participants: req.userId, pendingMembers: req.userId, privateFor: req.userId } }
       );
       const io = req.app.get("io");
       if (io) io.to(`user:${req.userId}`).emit("conversation:deleted", { conversationId });
@@ -245,7 +272,6 @@ router.get("/:conversationId/messages", requireAuth, async (req, res) => {
   const convo = await Conversation.findOne({ _id: conversationId, participants: req.userId });
   if (!convo) return res.status(404).json({ error: "Conversation not found" });
 
-  // Fast indexed fetch of latest 150 messages (excluding delete-for-me)
   const messages = await Message.find({ conversationId, deletedFor: { $ne: req.userId } })
     .populate("senderId", "name phone avatarUrl avatarColor identityPublicKey")
     .sort({ createdAt: -1 })
