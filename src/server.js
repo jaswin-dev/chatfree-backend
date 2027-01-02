@@ -10,11 +10,31 @@ import chatRoutes from "./routes/chats.js";
 import { registerSocketHandlers } from "./socket/index.js";
 
 const app = express();
-const allowedOrigins = (process.env.CLIENT_ORIGINS || "http://localhost:5173")
-  .split(",")
-  .map((s) => s.trim());
+const CAPACITOR_ORIGINS = [
+  "http://localhost",
+  "https://localhost",
+  "capacitor://localhost",
+  "ionic://localhost",
+];
+const allowedOrigins = Array.from(
+  new Set([
+    ...(process.env.CLIENT_ORIGINS || "http://localhost:5173")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean),
+    ...CAPACITOR_ORIGINS,
+  ])
+);
 
-app.use(cors({ origin: allowedOrigins, credentials: true }));
+app.use(
+  cors({
+    origin: (origin, cb) => {
+      if (!origin || allowedOrigins.includes(origin)) return cb(null, true);
+      return cb(null, false);
+    },
+    credentials: true,
+  })
+);
 app.use(express.json({ limit: "12mb" }));
 
 // Zero-dependency gzip compression for JSON API responses (rapid-fast payload delivery)
