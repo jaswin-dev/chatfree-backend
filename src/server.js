@@ -10,33 +10,36 @@ import chatRoutes from "./routes/chats.js";
 import { registerSocketHandlers } from "./socket/index.js";
 
 const app = express();
-const CAPACITOR_ORIGINS = [
+const DEFAULT_ORIGINS = [
+  "https://chatfree-frontend.vercel.app",
+  "http://localhost:5173",
   "http://localhost",
   "https://localhost",
-  "http://localhost:5173",
-  "capacitor://localhost",
   "capacitor://localhost",
   "ionic://localhost",
 ];
 const allowedOrigins = Array.from(
   new Set([
-    ...(process.env.CLIENT_ORIGINS || "http://localhost:5173")
+    ...(process.env.CLIENT_ORIGINS || "")
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean),
-    ...CAPACITOR_ORIGINS,
+    ...DEFAULT_ORIGINS,
   ])
 );
 
-app.use(
-  cors({
-    origin: (origin, cb) => {
-      if (!origin || allowedOrigins.includes(origin)) return cb(null, true);
-      return cb(null, false);
-    },
-    credentials: true,
-  })
-);
+const corsOptions = {
+  origin: (origin, cb) => {
+    // Allow Electron file:// ("null"), native requests (no origin), and all allowed origins
+    if (!origin || origin === "null" || allowedOrigins.includes(origin)) {
+      return cb(null, true);
+    }
+    return cb(null, false);
+  },
+  credentials: true,
+};
+
+app.use(cors(corsOptions));
 app.use(express.json({ limit: "12mb" }));
 
 // Zero-dependency gzip compression for JSON API responses (rapid-fast payload delivery)
@@ -70,7 +73,7 @@ app.use("/api/chats", chatRoutes);
 
 const server = http.createServer(app);
 const io = new Server(server, {
-  cors: { origin: allowedOrigins, credentials: true },
+  cors: corsOptions,
   transports: ["websocket", "polling"],
   perMessageDeflate: false,
   pingInterval: 10000,
