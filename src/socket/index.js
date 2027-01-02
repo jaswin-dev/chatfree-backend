@@ -8,7 +8,46 @@ const onlineSockets = new Map();
 const PARTICIPANT_FIELDS = "name phone email about avatarUrl avatarColor identityPublicKey isOnline lastSeen";
 const SENDER_FIELDS = "name phone avatarUrl avatarColor identityPublicKey";
 
+const pendingPairings = new Map();
+const PAIR_TTL_MS = 3 * 60 * 1000;
+
+function generatePairCode() {
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  let code = "CF-";
+  for (let i = 0; i < 6; i += 1) {
+    code += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return code;
+}
+
 export function registerSocketHandlers(io) {
+  // Unauthenticated namespace strictly for Web/TV QR & Code login waiting room
+  const pairNs = io.of("/pair");
+  pairNs.on("connection", (pairSocket) => {
+    pairSocket.on("pair:request", (ack) => {
+      // Remove any old code belonging to this socket
+      for (const [k, v] of pendingPairings.entries()) {
+        if (v.socketId === pairSocket.id || Date.now() - v.createdAt > PAIR_TTL_MS) {
+          pendingPairings.delete(k);
+        }
+      }
+      let code = generatePairCode();
+      while (pendingPairings.has(code)) code = generatePairCode();
+      pendingPairings.set(code, {
+        socketId: pairSocket.id,
+        createdAt: Date.now(),
+        ua: pairSocket.handshake.headers?.["user-agent"] || "",
+      });
+      ack?.({ code, expiresInMs: PAIR_TTL_MS });
+    });
+
+    pairSocket.on("disconnect", () => {
+      for (const [k, v] of pendingPairings.entries()) {
+        if (v.socketId === pairSocket.id) pendingPairings.delete(k);
+      }
+    });
+  });
+
   io.use((socket, next) => {
     const token = socket.handshake.auth?.token;
     if (!token) return next(new Error("Unauthorized"));
@@ -38,6 +77,53 @@ export function registerSocketHandlers(io) {
 
     socket.on("conversation:join", (conversationId) => {
       if (conversationId) socket.join(String(conversationId));
+    });
+
+    // Real QR / Code Device Linking: logged-in phone approves waiting Web/TV socket
+    socket.on("device:link", async ({ code = "" } = {}, ack) => {
+      try {
+        const normalized = String(code || "").trim().toUpperCase();
+        const entry = pendingPairings.get(normalized);
+        if (!entry || Date.now() - entry.createdAt > PAIR_TTL_MS) {
+          pendingPairings.delete(normalized);
+          return ack?.({ error: "Invalid or expired pairing code" });
+        }
+        pendingPairings.delete(normalized);
+
+        const userDoc = await User.findById(userId).select(PARTICIPANT_FIELDS).lean();
+        if (!userDoc) return ack?.({ error: "Account not found" });
+
+        const signedToken = jwt.sign({ sub: String(userId) }, process.env.JWT_SECRET, {
+          expiresIn: "30d",
+        });
+
+        const safeUser = {
+          id: String(userDoc._id),
+          name: userDoc.name,
+          phone: userDoc.phone || "",
+          email: userDoc.email || "",
+          about: userDoc.about || "",
+          avatarUrl: userDoc.avatarUrl || "",
+          avatarColor: userDoc.avatarColor || "#00a884",
+          identityPublicKey: userDoc.identityPublicKey || "",
+        };
+
+        const ua = entry.ua || "";
+        const deviceLabel = /tv|smarttv|googletv|appletv/i.test(ua)
+          ? "ChatFree Smart TV"
+          : /electron/i.test(ua)
+          ? "ChatFree Desktop"
+          : "ChatFree Web";
+
+        pairNs.to(entry.socketId).emit("pair:approved", {
+          token: signedToken,
+          user: safeUser,
+        });
+
+        return ack?.({ ok: true, deviceLabel });
+      } catch (err) {
+        return ack?.({ error: err.message || "Could not link device" });
+      }
     });
 
     // Rapid-fast message delivery: pre-generate _id, broadcast immediately, persist in background
@@ -103,14 +189,11 @@ export function registerSocketHandlers(io) {
           .lean();
 
         if (updatedConvo) {
-          const privateForIds = (updatedConvo.privateFor || []).map(String);
+          let convoEmitter = io.to(`user:${userId}`);
           convo.participants.forEach((pid) => {
-            const pidStr = pid.toString();
-            io.to(`user:${pidStr}`).emit("conversation:updated", {
-              ...updatedConvo,
-              isPrivate: privateForIds.includes(pidStr),
-            });
+            convoEmitter = convoEmitter.to(`user:${pid.toString()}`);
           });
+          convoEmitter.emit("conversation:updated", updatedConvo);
         }
       } catch (err) {
         return ack?.({ error: err.message });
