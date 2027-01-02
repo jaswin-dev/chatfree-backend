@@ -13,6 +13,8 @@ const app = express();
 const CAPACITOR_ORIGINS = [
   "http://localhost",
   "https://localhost",
+  "http://localhost:5173",
+  "capacitor://localhost",
   "capacitor://localhost",
   "ionic://localhost",
 ];
